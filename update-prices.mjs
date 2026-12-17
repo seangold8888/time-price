@@ -10,12 +10,17 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const FILE = join(HERE, "prices.json");
 const UA = { "User-Agent": "Mozilla/5.0 (time-price updater)" };
 const STALE_DAYS = 90;
+// 자동 항목은 출처가 하루 못 열려도 어제 값이 그대로 맞다. 가진 값의 기준일이
+// 이보다 오래됐을 때만 작업을 실패로 끝내 알림을 보낸다 (참가격은 월간, KB는 주간).
+const MAX_AGE_DAYS = { "seoul-apt": 21, jjajang: 100 };
+const TRIES = 3;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const today = new Date();
 const ymd = d => d.toISOString().slice(0, 10);
 
 async function getJson(url) {
-  const r = await fetch(url, { headers: UA });
+  const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error(`${url} → HTTP ${r.status}`);
   return r.json();
 }
@@ -41,7 +46,7 @@ async function kbSeoulApt() {
 // 한국소비자원 참가격 외식비 (서울 자장면). 기본 조회가 최신 월
 async function chamPriceJjajang() {
   const url = "https://www.price.go.kr/tprice/portal/servicepriceinfo/dineoutprice/dineOutPriceList.do";
-  const r = await fetch(url, { headers: UA });
+  const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error(`참가격 HTTP ${r.status}`);
   const html = await r.text();
   const year = html.match(/<option value="(\d{4})" selected>/)?.[1];
@@ -60,7 +65,7 @@ async function chamPriceJjajang() {
 const AUTO = { "seoul-apt": kbSeoulApt, jjajang: chamPriceJjajang };
 
 const data = JSON.parse(await readFile(FILE, "utf8"));
-let changed = 0, failed = 0;
+let changed = 0, failed = 0, stale = 0;
 for (const it of data.items) {
   const fn = AUTO[it.id];
   if (!fn) {
@@ -69,7 +74,15 @@ for (const it of data.items) {
     continue;
   }
   try {
-    const v = await fn();
+    let v;
+    for (let i = 1; ; i++) {
+      try { v = await fn(); break; }
+      catch (e) {
+        if (i >= TRIES) throw e;
+        console.warn(`… ${it.name}: ${e.message} — ${i}번째 실패, 다시 시도`);
+        await sleep(15000);
+      }
+    }
     const before = it.price;
     if (before !== v.price || it.asof !== v.asof) {
       Object.assign(it, v, { checked: ymd(today) });
@@ -78,7 +91,11 @@ for (const it of data.items) {
     console.log(`✓ ${it.name}: ${before.toLocaleString()} → ${v.price.toLocaleString()}원 (${v.asof})`);
   } catch (e) {
     failed++;
-    console.error(`✗ ${it.name}: ${e.message} — 기존 값 유지`);
+    // asof는 'YYYY-MM-DD' 또는 'YYYY-MM'(그 달 1일로 본다)
+    const age = (today - new Date(it.asof.length === 7 ? `${it.asof}-01` : it.asof)) / 86400000;
+    const limit = MAX_AGE_DAYS[it.id];
+    if (age > limit) stale++;
+    console.error(`✗ ${it.name}: ${e.message} — 기존 값 유지 (기준 ${it.asof}, ${Math.floor(age)}일 전${age > limit ? ` · ${limit}일 넘음` : ""})`);
   }
 }
 // 새 데이터가 있을 때만 파일을 고친다 (날짜만 바뀌는 빈 커밋 방지)
@@ -87,4 +104,5 @@ if (changed) {
   await writeFile(FILE, JSON.stringify(data, null, 2) + "\n", "utf8");
 }
 console.log(`새 데이터 ${changed}개, 실패 ${failed}개.${changed ? " prices.json 저장." : " 파일 그대로."}`);
-if (failed) process.exitCode = 1;
+// 출처가 잠깐 안 열린 건 실패로 치지 않는다 — 가진 값이 오래됐을 때만 실패
+if (stale) process.exitCode = 1;
